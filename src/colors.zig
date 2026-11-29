@@ -1,5 +1,6 @@
 const logger = @import("logger.zig");
 const config = @import("config.zig");
+const globals = @import("globals.zig");
 
 const Colors = enum {
     reset,
@@ -28,5 +29,5 @@ const Colors = enum {
 };
 
 pub fn get(comptime color: Colors) []const u8 {
-    return if (config.Config.current.no_colors) "" else @field(Colors.codes, @tagName(color));
+    return if (globals.cfg.no_colors) "" else @field(Colors.codes, @tagName(color));
 }

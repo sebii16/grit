@@ -30,7 +30,6 @@ const Option = struct {
     short: ?u8,
     effect: OptionEffect,
     category: OptionCategory
-
 };
 
 fn defOpt(long: []const u8, short: ?u8, arg: ?[]const u8, desc: []const u8, effect: OptionEffect, category: OptionCategory) Option {
@@ -49,6 +48,7 @@ const cli_options = [_]Option{
     defOpt("version", 'v', null, "Show version, license information and exit.", .{ .set_mode = .version }, .general),
     defOpt("no-colors", null, null, "Disable colored output.", .{ .set_field = "no_colors" }, .general),
 
+    defOpt("no-builtin-vars", null, null, "Don't add builtin variables (such as OS, CWD, ...).", .{ .set_field = "no_builtin_vars" }, .execution),
     defOpt("no-discovery", null, null, "Only look for a gritfile in the current directory.", .{ .set_field = "no_discovery" }, .execution),
     defOpt("file", 'f', "FILE", "Override file to read from (default: gritfile).", .{ .set_field = "file_name" }, .execution),
     defOpt("dry-run", 'd', null, "Print commands without executing them.", .{ .set_field = "dry_run" }, .execution),
@@ -102,7 +102,10 @@ pub const flag_list = blk: {
             .execution => if (append_to_end) &execution_end else &execution
         };
 
-        category.* = category.* ++ std.fmt.comptimePrint("  {s}--{s} {s}{s}{s}\n", .{short, opt.long, arg, " " ** (max_len - len + pad), opt.description});
+        var spaces: [max_len - len + pad]u8 = undefined;
+        @memset(&spaces, ' ');
+
+        category.* = category.* ++ std.fmt.comptimePrint("  {s}--{s} {s}{s}{s}\n", .{short, opt.long, arg, spaces, opt.description});
     }
 
     break :blk general ++ general_end ++ "\n" ++ execution ++ execution_end;
@@ -122,6 +125,7 @@ pub const help_msg =
 pub fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, cfg: *config.Config) !Mode {
     // start after executable name
     var i: usize = 1;
+    var mode: ?Mode = null;
 
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -129,30 +133,34 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, cfg: *confi
         const option = findOption(arg) orelse {
             // if the encountered arg isnt an option treat it as a task name
             if (arg[0] != '-' and cfg.task == null) {
-                cfg.task = arg;
+                cfg.task = .{ .name = arg, .is_default = false };
                 continue;
             } else return usageError(.unknown_option, arg, null);
         };
 
         switch (option.effect) {
-            .set_mode => |mode| {
+            .set_mode => |m| {
                 if (cfg.task != null) {
-                    // dont allow --help and --version after a task has been provided
+                    // dont allow --help and --version, etc after a task has been provided
                     logger.err("option '{s}{s}{s}' is not allowed after specifying a task", .{colors.get(.bold), arg, colors.get(.reset)});
                     return error.InvalidModeFlag;
+                } else if (mode) |_| {
+                    logger.warning("option '{s}{s}{s}' has been ignored because it's invalid in this context", .{colors.get(.bold), arg, colors.get(.reset)});
+                    continue;
                 }
-                return mode;
+                mode = m;
             },
             .set_field => |field| {
-                inline for (@typeInfo(@TypeOf(cfg.*)).@"struct".fields) |struct_field| {
-                    if (std.mem.eql(u8, field, struct_field.name)) 
-                        try parseField(arena, cfg, struct_field, args, &i);
+                const info = @typeInfo(@TypeOf(cfg.*)).@"struct";
+                inline for (info.field_names, info.field_types) |name, T| {
+                    if (std.mem.eql(u8, field, name)) 
+                        try parseField(arena, cfg, name, T, args, &i);
                 }
             }
         }
     }
 
-    return .run;
+    return mode orelse .run;
 }
 
 fn findOption(arg: []const u8) ?Option {
@@ -174,24 +182,26 @@ fn findOption(arg: []const u8) ?Option {
     return null;
 }
 
-fn parseField(arena: std.mem.Allocator, cfg: *config.Config, comptime field: std.builtin.Type.StructField, args: []const []const u8, index: *usize) !void {
-    const field_value = &@field(cfg, field.name);
+fn parseField(arena: std.mem.Allocator, cfg: *config.Config, comptime field_name: []const u8, comptime field_type: type, args: []const []const u8, index: *usize) !void {
+    const field_value = &@field(cfg, field_name);
 
-    switch (@typeInfo(field.type)) {
+    switch (@typeInfo(field_type)) {
         .bool => {
             field_value.* = true;
         },
         .int => {
             const value = try getValue(index, args);
-            field_value.* = std.fmt.parseInt(field.type, value, 10) catch {
+            field_value.* = std.fmt.parseInt(field_type, value, 10) catch {
                 return usageError(.invalid_value, args[index.* - 1], args[index.*]);
             };
         },
         .optional => |optional| {
             if (optional.child == []const u8) {
                 field_value.* = try getValue(index, args);
+            } else if (optional.child == @typeInfo(@FieldType(config.Config, "task")).optional.child) {
+                // ignored
             } else {
-                @compileError("unhandled type: " ++ @typeName(field.type));
+                @compileError("unhandled type: " ++ @typeName(field_type));
             }
         },
         .pointer => |pointer| {
@@ -202,11 +212,11 @@ fn parseField(arena: std.mem.Allocator, cfg: *config.Config, comptime field: std
 
                 field_value.* = try util.splitString(arena, value, ' ');
             } else {
-                @compileError("unhandled type: " ++ @typeName(field.type));
+                @compileError("unhandled type: " ++ @typeName(field_type));
             }
         },
         .@"union" => {
-            if (field.type == config.ThreadCount) {
+            if (field_type == @FieldType(config.Config, "threads")) {
                 const value = try getValue(index, args);
 
                 const n = std.fmt.parseUnsigned(usize, value, 10) catch {
@@ -221,10 +231,10 @@ fn parseField(arena: std.mem.Allocator, cfg: *config.Config, comptime field: std
 
                 field_value.* = .{ .count = n };
             } else {
-                @compileError("unhandled union type: " ++ @typeName(field.type));
+                @compileError("unhandled union type: " ++ @typeName(field_type));
             }
         },
-        else => @compileError("unhandled type: " ++ @typeName(field.type)),
+        else => {},
     }
 }
 
@@ -256,8 +266,10 @@ fn usageError(wrong_usage_type: WrongUsageType, option: []const u8, arg: ?[]cons
         .unknown_option => {
             logger.err("unknown option '{s}{s}{s}'", .{ colors.get(.red_bold), option, colors.get(.reset) });
             const similar = getSimilarOption(option);
-            if (similar) |opt| 
-                logger.out(true, .none, null, "\ndid you mean '{s}--{s}{s}'?", .{ colors.get(.green_bold), opt, colors.get(.reset) });
+            if (similar) |opt|
+                logger.out(true, .none, null, "\ndid you mean '{s}{s}{s}{s}'?", .{
+                    colors.get(.green_bold), if (opt.len > 1) "--" else "-", opt, colors.get(.reset) 
+                });
 
             return error.UnknownOption;
         },
@@ -292,17 +304,27 @@ fn usageError(wrong_usage_type: WrongUsageType, option: []const u8, arg: ?[]cons
 
 const SimilarOptions = struct {
     str: ?[]const u8 = null,
-    edit_distance: usize = 3
+    edit_distance: usize = std.math.maxInt(usize)
 };
 
 fn getSimilarOption(option: []const u8) ?[]const u8 {
     const stripped = std.mem.trimStart(u8, option, "-");
     var best_match: SimilarOptions = .{};
+    
+    const max_distance = 2;
 
     for (cli_options) |opt| {
+        // typos like -hj -> -h
+        if (option.len == 3 and option[0] == '-' and option[1] != '-') {
+            if (opt.short) |short| {
+                if (option[1] == short)
+                    return option[1..2];
+            }
+        }
+
         const edit_distance = util.getEditDistance(stripped, opt.long) orelse continue;
 
-        if (edit_distance <= 2 and edit_distance < best_match.edit_distance)
+        if (edit_distance <= max_distance and edit_distance < best_match.edit_distance)
             best_match = .{ .edit_distance = edit_distance, .str = opt.long };
     }
 

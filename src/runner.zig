@@ -14,27 +14,32 @@ pub fn runTask(
     cfg: *config.Config,
     prs: *const parser.Parser,
     vars: *const variables.Vars) !void {
-
-    var is_default_task = false;
+    _ = prs;
 
     if (cfg.task == null) {
-        cfg.task = prs.default_task orelse {
-            logger.err("no task selected", .{});
-            return error.MissingTask;
-        };
-        is_default_task = true;
+        logger.err("no task selected", .{});
+        return error.MissingTask;
     }
+
+    const resolved_task = &cfg.task.?;
 
     for (ast) |node| {
         switch (node) {
             .TaskDecl => |task| {
                 const has_alias = task.alias != null;
 
-                if (!std.mem.eql(u8, task.name, cfg.task.?) and (!has_alias or !std.mem.eql(u8, task.alias.?, cfg.task.?))) continue;
+                if (!std.mem.eql(u8, task.name, resolved_task.name) and (!has_alias or !std.mem.eql(u8, task.alias.?, resolved_task.name))) continue;
 
                 var parallel_batch: std.ArrayList([]const u8) = .empty;
 
-                logger.info("selected task: {s}{s}{s}{s}", .{colors.get(.bold), if (is_default_task) "@default " else "", task.name, colors.get(.reset)});
+                logger.info(
+                    "running task: {s}{s}{s}{s}",
+                    .{
+                        colors.get(.bold),
+                        task.name,
+                        colors.get(.reset),
+                        if (resolved_task.is_default) " (default)" else "",
+                    });
 
                 try processSteps(arena, gpa, io, task.steps, cfg, vars, &parallel_batch, task.name);
 
@@ -42,9 +47,7 @@ pub fn runTask(
                     try scheduler.scheduleCommands(io, gpa, parallel_batch.items, cfg);
 
                 if (!scheduler.had_work)
-                    logger.info("nothing to do for task {s}{s}{s}", .{ colors.get(.bold), cfg.task.?, colors.get(.reset) })
-                else 
-                    logger.info("all done", .{});
+                    logger.info("nothing to do for task {s}{s}{s}", .{ colors.get(.bold), task.name, colors.get(.reset) });
 
                 return;
             },
@@ -52,7 +55,7 @@ pub fn runTask(
         }
     }
 
-    logger.err("task {s}'{s}'{s} doesn't exist.", .{colors.get(.bold), cfg.task.?, colors.get(.reset)});
+    logger.err("task {s}'{s}'{s} doesn't exist.", .{colors.get(.bold), resolved_task.name, colors.get(.reset)});
     return error.InvalidTask;
 }
 
@@ -85,15 +88,10 @@ fn processSteps(
             },
             .cmd => |cmd| {
                 const expanded = 
-                    if (!cfg.no_expand)
-                        vars.expand(gpa, cmd, cfg.task.?) catch |e| {
-                            if (e == error.InvalidVariable) return e;
-
-                            logger.err("variable expansion for command {s}'{s}'{s} failed", .{ colors.get(.bold), cmd, colors.get(.reset) });
-                            logger.debug("{s}", .{ @errorName(e) });
-                            return e;
-                        } orelse cmd
-                    else cmd;
+                    if (cfg.no_expand)
+                        cmd.str
+                    else
+                        try vars.expand(gpa, cmd.str, cmd.line) orelse cmd.str;
 
                 if (cfg.parallel)
                     try parallel_batch.append(arena, expanded)

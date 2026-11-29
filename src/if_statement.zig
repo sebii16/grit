@@ -68,12 +68,12 @@ pub const Condition = struct {
     }
 
     pub fn evaluate(self: *const @This(), vars: *const variables.Vars) !bool { 
-        const value = variables.Vars.getVariable(vars, self.lhs) catch {
+        const variable = variables.Vars.getVariable(vars, self.lhs) catch {
             logger.syntax(self.line, "'{s}' is undefined", .{self.lhs});
             return error.UndefinedVariable;
         };
 
-        return switch (value) {
+        return switch (variable.value) {
             .string => |s| blk: {
                 if (!self.right_is_string) {
                     logger.syntax(
@@ -102,7 +102,7 @@ pub const Condition = struct {
                             self.lhs,
                             colors.get(.reset),
                             colors.get(.bold),
-                            @tagName(std.meta.activeTag(value)),
+                            @tagName(std.meta.activeTag(variable.value)),
                             colors.get(.reset),
                         }
                     );

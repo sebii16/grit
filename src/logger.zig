@@ -11,12 +11,18 @@ pub fn init(cfg: *config.Config, io_: std.Io, env: *std.process.Environ.Map) voi
 
     const stdout = std.Io.File.stdout();
     const is_tty = stdout.isTty(io) catch false;
-    const term_env = env.get("TERM");
 
-    cfg.no_colors = !if (is_tty and comptime globals.os == .windows) br: {
-        std.Io.File.stdout().enableAnsiEscapeCodes(io) catch {};
-        break :br stdout.supportsAnsiEscapeCodes(io) catch false;
-    } else is_tty and (term_env == null or !std.mem.eql(u8, term_env.?, "dumb"));
+    const dumb = if (env.get("TERM")) |t| std.mem.eql(u8, t, "dumb") else true;
+    const no_color_env = if (env.get("NO_COLOR")) |nc| nc.len > 0 else false;
+
+    cfg.no_colors = if (no_color_env) true else if (comptime globals.os == .windows) br: {
+        if (!is_tty) break :br true;
+        stdout.enableAnsiEscapeCodes(io) catch {};
+        break :br !(stdout.supportsAnsiEscapeCodes(io) catch false);
+    } else br: {
+        if (!is_tty) break :br true;
+        break :br dumb;
+    };
 }
 
 const LogLevel = enum {
@@ -32,8 +38,8 @@ pub fn info(comptime fmt: []const u8, args: anytype) void {
     out(true, .info, null, fmt, args);
 }
 
-pub inline fn debug(comptime fmt: []const u8, args: anytype) void {
-    if (comptime builtin.mode == .Debug)
+pub fn debug(comptime fmt: []const u8, args: anytype) void {
+    if (comptime builtin.mode == .debug)
         out(true, .debug, null, fmt, args);
 }
 
@@ -62,7 +68,7 @@ pub fn outLocked(level: LogLevel, lock: bool, comptime fmt: []const u8, args: an
 }
 
 pub fn out(nl: bool, level: LogLevel, line: ?u32, comptime fmt: []const u8, args: anytype) void {
-    if (builtin.is_test or (level != .err and config.Config.current.quiet)) return;
+    if (builtin.is_test or (level != .err and globals.cfg.quiet)) return;
     
     var stdout_writer = std.Io.File.stdout().writer(io, &.{});
     var stderr_writer = std.Io.File.stderr().writer(io, &.{});
@@ -73,8 +79,7 @@ pub fn out(nl: bool, level: LogLevel, line: ?u32, comptime fmt: []const u8, args
     };
 
     const prefix = switch (level) {
-        .none => "",
-        .info => "[info] ",
+        .none, .info => "",
         .debug => "[debug] ",
         .warning => "warning: ",
         .err => "error: ",
@@ -82,8 +87,7 @@ pub fn out(nl: bool, level: LogLevel, line: ?u32, comptime fmt: []const u8, args
     };
 
     const color_code = switch (level) {
-        .none => "",
-        .info => colors.get(.green_bold),
+        .none, .info => "",
         .warning => colors.get(.yellow_bold),
         .err, .syntax => colors.get(.red_bold),
         .debug => colors.get(.magenta_bold)
@@ -93,7 +97,7 @@ pub fn out(nl: bool, level: LogLevel, line: ?u32, comptime fmt: []const u8, args
         output.print(
             "{s}:{d}: {s}{s}{s}" ++ fmt ++ "{s}",
             .{
-                config.Config.current.file_name,
+                globals.cfg.file_name,
                 line.?,
                 color_code,
                 prefix,

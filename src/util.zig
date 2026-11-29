@@ -25,8 +25,6 @@ pub fn findFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, fi
         const path = try std.fs.path.join(gpa, &.{ dir, file_name });
         defer gpa.free(path);
 
-        logger.debug("trying {s}", .{path});
-        
         if (std.Io.Dir.access(std.Io.Dir.cwd(), io, path, .{})) |_| {
             if (!std.mem.eql(u8, dir, cwd))
                 logger.info("found {s}{s}{s}{s}{s}", .{ dir, sep, colors.get(.bold), file_name, colors.get(.reset) });
@@ -42,7 +40,7 @@ pub fn findFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, fi
         dir = std.fs.path.dirname(dir) orelse break;
     }
 
-    logger.err("couldn't find {s}'{s}'{s}", .{ colors.get(.bold), file_name, colors.get(.reset) });
+    logger.err("couldn't find file '{s}{s}{s}'", .{ colors.get(.red_bold), file_name, colors.get(.reset) });
     return error.FileNotFound;
 }
 
@@ -51,7 +49,7 @@ pub fn readFile(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, di
     defer gpa.free(joined_path);
 
     return std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, joined_path, arena, .unlimited) catch {
-        logger.err("failed to read {s}'{s}'{s}", .{colors.get(.bold), joined_path, colors.get(.reset)});
+        logger.err("couldn't read file '{s}{s}{s}'", .{colors.get(.red_bold), joined_path, colors.get(.reset)});
         return error.FailedFileRead;
     };
 }

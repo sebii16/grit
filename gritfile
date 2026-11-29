@@ -2,27 +2,29 @@ FILES = "src/main.zig"
 OUT = "grit"
 DEBUG_FLAGS = "-O Debug -freference-trace=10"
 RELEASE_FLAGS = "-O ReleaseFast -fstrip"
+DEBUG_OUT = "$OUT-d"
 
-@alias(c)
+@alias=c
 clean {
     "rm -f *.exe"
     "rm -f *.pdb"
     "rm -f $OUT"
     "rm -f $OUT-d"
+    "rm gen_cli_md"
 }
 
-@default
-@alias(d)
+@[default, alias=d]
 debug {
     @if OS == "windows" {
-        "zig build-exe $FILES -femit-bin=$OUT-d.exe $DEBUG_FLAGS"
+        "zig build-exe $FILES -femit-bin=$DEBUG_OUT.exe $DEBUG_FLAGS"
     } @elif OS == "linux" {
-        "zig build-exe $FILES -femit-bin=$OUT-d $DEBUG_FLAGS"
+        "zig build-exe $FILES -femit-bin=$DEBUG_OUT $DEBUG_FLAGS"
     }
 }
 
-@alias(r)
+@alias=r
 release {
+    "zig test src/test.zig"
     @if OS == "windows" {
         "zig build-exe $FILES -femit-bin=$OUT.exe $RELEASE_FLAGS"
     } @elif OS == "linux" {
@@ -30,7 +32,7 @@ release {
     }
 }
 
-@alias(i)
+@alias=i
 install {
   @if OS == "windows" {
     "copy $OUT.exe c:\grit"
@@ -40,7 +42,7 @@ install {
   }
 }
 
-@alias(g)
+@alias=gen
 gen_cli_md {
     @if OS == "windows" {
         'zig build-exe src/gen_cli_md.zig -femit-bin="gen_cli_md.exe"'
@@ -51,7 +53,11 @@ gen_cli_md {
     }
 }
 
-@alias(t)
+@alias=t
 test {
-    "zig test src/parser.zig"
+    "zig test src/test.zig"
+}
+
+fail {
+    'echo "$OSAA"'
 }

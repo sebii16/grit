@@ -3,6 +3,8 @@
 ## Planned
 - [ ] Add task dependencies
 - [x] Add --list command
-- [ ] Improve command scheduling to spawn a new command when one is finished in parallel mode
-- [ ] Add tests
+- [ ] Add tests for all systems
 - [x] Improve cli error messages
+- [x] Add variable expansion inside of variable declarations
+- [x] Accept chained directives @[...]
+- [ ] Add task descriptions

@@ -13,13 +13,6 @@ pub fn scheduleCommands(io: std.Io, gpa: std.mem.Allocator, items: []const []con
     if (!had_work)
         had_work = true;
 
-    if (cfg.dry_run) {
-        for (items) |cmd| {
-            logger.out(true, .none, null, "{s} [dry_run]", .{ cmd });
-        }
-        return;
-    }
-
     const thread_count = switch (cfg.threads) {
         .auto => std.Thread.getCpuCount() catch 1,
         .count => |n| n,
@@ -58,14 +51,18 @@ pub fn scheduleCommands(io: std.Io, gpa: std.mem.Allocator, items: []const []con
         spawned += batch.len;
 
         for (workers[0..spawned], 0..) |*w, i| {
-            w.await(io) catch |e| {
-                logger.out(true, if (cfg.ignore_errors) .warning else .err, null, "command '{s}{s}{s}' failed{s}", .{
-                    colors.get(.bold), batch[i], colors.get(.reset), if (cfg.ignore_errors) "" else ". stopping",
-                });
+            var err: ?anyerror = null;
+            w.await(io) catch |e| { err = e; };
 
-                if (!cfg.ignore_errors)
-                    return e;
-            };
+            logger.info("{s}: {s}{s}{s}{s}", .{
+                batch[i],
+                if (err) |_| colors.get(.red_bold) else colors.get(.green_bold),
+                if (err) |_| "failed" else "done",
+                colors.get(.reset),
+                if (cfg.dry_run) " (dry_run)" else "",
+            });
+
+            if (err != null and !cfg.ignore_errors) return err.?;
         } 
 
         spawned = 0;
@@ -74,7 +71,7 @@ pub fn scheduleCommands(io: std.Io, gpa: std.mem.Allocator, items: []const []con
 }
 
 fn worker(gpa: std.mem.Allocator, io: std.Io, cfg: *const config.Config, cmd: []const u8, parallel: bool) !void {
-    logger.outLocked(.none, parallel, "{s}", .{ cmd });
+    if (cfg.dry_run) return;
 
     const argv = try gpa.alloc([]const u8, cfg.shell.len + 1);
     defer gpa.free(argv);
@@ -83,17 +80,17 @@ fn worker(gpa: std.mem.Allocator, io: std.Io, cfg: *const config.Config, cmd: []
     @memcpy(argv[0..cfg.shell.len], cfg.shell);
     argv[cfg.shell.len] = cmd;
 
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         const argv_joined = try std.mem.join(gpa, " ", argv);
         defer gpa.free(argv_joined);
         logger.outLocked(.debug, parallel, "child process argv: {s}", .{argv_joined});
     }
 
     // if file_dir is set execute all commands from that path
-    const res = if (cfg.file_dir) |cwd| 
-        try std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = cwd } })
+    const res = (if (cfg.file_dir) |cwd| 
+        std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = cwd } })
     else
-        try std.process.run(gpa, io, .{ .argv = argv });
+        std.process.run(gpa, io, .{ .argv = argv })) catch |e| return e;
 
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);

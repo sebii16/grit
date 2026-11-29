@@ -6,10 +6,15 @@ const logger = @import("logger.zig");
 const colors = @import("colors.zig");
 const config = @import("config.zig");
 
-pub const Value = union(enum) {
+const Value = union(enum) {
     string: []const u8,
     version: std.SemanticVersion,
     boolean: bool,
+};
+
+pub const Variable = struct {
+    value: Value,
+    line: ?u32 = null,
 
     const AsStringResult = struct {
         str: []const u8 = &.{},
@@ -19,7 +24,7 @@ pub const Value = union(enum) {
     pub fn asString(self: @This(), gpa: std.mem.Allocator) !AsStringResult {
         var res = AsStringResult{};
 
-        switch (self) {
+        switch (self.value) {
             .string => |s| {
                 // no need to allocate here because all string variables are already allocated or comptime known
                 res.str = s;
@@ -38,7 +43,7 @@ pub const Value = union(enum) {
     }
 };
 
-pub const VarMap = std.StringHashMap(Value);
+pub const VarMap = std.StringHashMap(Variable);
 
 pub const builtin_variables = [_][]const u8 {
     "OS",
@@ -50,7 +55,7 @@ pub const builtin_variables = [_][]const u8 {
 
 pub const Vars = struct {
     map: VarMap,
-    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
     io: std.Io,
 
     pub fn dump(self: *const @This(), gpa: std.mem.Allocator) !void {
@@ -62,35 +67,42 @@ pub const Vars = struct {
             const value = entry.value_ptr.*.asString(gpa) catch continue;
             defer if (value.allocated) gpa.free(value.str);
 
-            logger.out(true, .none, null, "{s} = \"{s}\"", .{entry.key_ptr.*, value.str});
+            const is_string = std.meta.activeTag(entry.value_ptr.*.value) == .string;
+
+            logger.out(true, .none, null, "{s} = {s}{s}{s}", .{
+                entry.key_ptr.*, if (is_string) "\"" else "", value.str, if (is_string) "\"" else "",
+            });
         }
     }
 
-    fn addBuiltinVariables(self: *@This(), cfg: *const config.Config) !void {
-        const cwd = try std.process.currentPathAlloc(self.io, self.allocator);
+    pub fn addBuiltinVariables(self: *@This(), cfg: *const config.Config) !void {
+        const cwd = try std.process.currentPathAlloc(self.io, self.arena);
         const root_dir = cfg.file_dir orelse cwd;
 
-        try self.map.put("OS", .{ .string = @tagName(globals.os) });
-        try self.map.put("ARCH", .{ .string = @tagName(globals.arch) });
-        try self.map.put("CWD", .{ .string = cwd });
-        try self.map.put("GRIT_VER", .{ .version = globals.ver });
-        try self.map.put("ROOT_DIR", .{ .string = root_dir });
+        try self.map.put("OS", .{ .value = .{ .string = @tagName(globals.os) } });
+        try self.map.put("ARCH", .{ .value = .{ .string = @tagName(globals.arch) } });
+        try self.map.put("CWD", .{ .value = .{ .string = cwd } });
+        try self.map.put("GRIT_VER", .{ .value = .{ .version = globals.ver } });
+        try self.map.put("ROOT_DIR", .{ .value = .{ .string = root_dir } });
 
         logger.debug("builtin variables added", .{});
     }
 
-    pub fn buildMap(allocator: std.mem.Allocator, io: std.Io, ast: []const parser.Ast, cfg: *const config.Config) !@This() {
+    pub fn buildMap(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, ast: []const parser.Ast, cfg: *const config.Config) !@This() {
         var self = @This(){
-            .map = VarMap.init(allocator),
-            .allocator = allocator, 
+            .map = VarMap.init(arena),
+            .arena = arena, 
             .io = io,
         };
 
-        try self.addBuiltinVariables(cfg);
+        //try self.addBuiltinVariables(cfg);
 
         for (ast) |node| {
             switch (node) {
-                .VarDecl => |v| try self.map.put(v.name, .{ .string = v.value }),
+                .VarDecl => |v| {
+                    const expanded = if (cfg.no_expand) v.value else try self.expand(gpa, v.value, v.line) orelse v.value;
+                    try self.map.put(v.name, .{ .line = v.line, .value = .{ .string = expanded } });
+                },
                 else => {},
             }
         }
@@ -100,9 +112,12 @@ pub const Vars = struct {
         return self;
     }
 
-    pub fn expand(self: *const @This(), gpa: std.mem.Allocator, input: []const u8, task_name: []const u8) !?[]u8 {
+    pub fn expand(self: *const @This(), gpa: std.mem.Allocator, input: []const u8, line: ?u32) !?[]u8 {
         // return null if there is nothing to expand
-        _ = std.mem.findScalar(u8, input, '$') orelse return null;
+        _ = std.mem.findScalar(u8, input, '$') orelse {
+            logger.debug("nothing to expand for {s}", .{input});
+            return null;
+        };
 
         var expanded: std.ArrayList(u8) = .empty;
 
@@ -114,7 +129,7 @@ pub const Vars = struct {
 
             // literal '$' when we encounter '$$'
             if (char == '$' and i + 1 < input.len and input[i + 1] == '$') {
-                try expanded.append(self.allocator, '$');
+                try expanded.append(self.arena, '$');
                 i += 1;
                 continue;
             }
@@ -128,47 +143,47 @@ pub const Vars = struct {
 
                 // literal $ if not followed by valid character
                 if (start == end) {
-                    try expanded.append(self.allocator, '$');
+                    try expanded.append(self.arena, '$');
                     continue;
                 }
 
                 const var_name = input[start..end];
                 const value = self.getVariable(var_name) catch |err| 
-                    return reportBadVariable(input, task_name, start, end, err);
+                    return reportBadVariable(input, line, start, end, err);
 
                 const value_string = try value.asString(gpa);
                 defer if (value_string.allocated) gpa.free(value_string.str);
 
-                try expanded.appendSlice(self.allocator, value_string.str);
+                try expanded.appendSlice(self.arena, value_string.str);
 
                 i = end - 1;
                 continue;
             }
-            try expanded.append(self.allocator, char);
+            try expanded.append(self.arena, char);
         }
 
         return expanded.items;
     }
 
-    pub fn getVariable(self: *const @This(), name: []const u8) !Value {
-        return self.map.get(name) orelse return error.InvalidVariable;
+    pub fn getVariable(self: *const @This(), name: []const u8) !Variable {
+        return self.map.get(name) orelse error.InvalidVariable;
     }
 };
 
-fn reportBadVariable(full_input: []const u8, task_name: []const u8, start: usize, end: usize, err: anyerror) anyerror {
-    logger.syntax(null, "undefined or invalid variable in task '{s}{s}{s}':\n", .{ colors.get(.bold), task_name, colors.get(.reset) });
+fn reportBadVariable(input: []const u8, line: ?u32, start: usize, end: usize, err: anyerror) anyerror {
+    logger.syntax(line, "undefined or invalid variable: ", .{});
 
-    const start_input = full_input[0..start - 1];
-    const variable = full_input[start - 1..end];
-    const rest_input = full_input[end..];
+    const start_input = input[0..start - 1];
+    const variable = input[start - 1..end];
+    const rest_input = input[end..];
 
     logger.out(true, .none, null, "{s}{s}{s}{s}{s}", .{start_input, colors.get(.red_bold), variable, colors.get(.reset), rest_input});
 
-    if (start > 1) {
+    if (start > 1)
         logger.out(false, .none, null, "\x1b[{d}C", .{ start - 1});
-    }
 
-    const tildes = [_]u8{'~'} ** 128;
+    var tildes: [globals.max_name_length]u8 = undefined;
+    @memset(&tildes, '~');
 
     logger.out(true, .none, null, "{s}^{s}{s}", .{
         colors.get(.red_bold),

@@ -10,16 +10,33 @@ const colors = @import("colors.zig");
 const util = @import("util.zig");
 const variables = @import("variables.zig");
 
-pub fn main(init: std.process.Init) u8 {
+// disable automatic error message by zig (thx claude)
+pub const std_options: std.Options = .{
+    .logFn = noopLog,
+};
+
+fn noopLog(
+    comptime level: std.log.Level,
+    comptime scope: @TypeOf(.enum_literal),
+    comptime format: []const u8,
+    args: anytype,
+)void {
+    _ = level;
+    _ = scope;
+    _ = format;
+    _ = args;
+}
+
+pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const gpa = init.gpa;
     const io = init.io;
 
-    const cfg = &config.Config.current;
+    const cfg = &globals.cfg;
     logger.init(cfg, io, init.environ_map);
 
-    const args = init.minimal.args.toSlice(arena) catch return 1;
-    const mode = cli.parseArgs(arena, args, cfg) catch return 1;
+    const args = try init.minimal.args.toSlice(arena);
+    const mode = try cli.parseArgs(arena, args, cfg);
     
     defer logger.debug("arena: {} bytes allocated", .{init.arena.queryCapacity()});
 
@@ -36,27 +53,23 @@ pub fn main(init: std.process.Init) u8 {
                     cfg.file_name = "<eval>";
                     break :blk src;
                 }
-                cfg.file_dir = util.findFile(gpa, arena, io, cfg.file_name, cfg.no_discovery) catch return 1;
-                break :blk util.readFile(arena, gpa, io, cfg.file_dir.?, cfg.file_name) catch return 1;
+                cfg.file_dir = try util.findFile(gpa, arena, io, cfg.file_name, cfg.no_discovery);
+                break :blk try util.readFile(arena, gpa, io, cfg.file_dir.?, cfg.file_name);
             };
 
-            var parser = p.Parser.init(arena, gpa, src);
-            const ast = parser.parseAll() catch return 1;
+            var parser = p.Parser.init(arena, gpa, src, cfg);
+            const ast = try parser.parseAll();
             
-            const vars = variables.Vars.buildMap(arena, io, ast, cfg) catch {
-                logger.err("failed to build variable map", .{});
-                return 1;
-            };
+            var vars = try variables.Vars.buildMap(arena, gpa, io, ast, cfg);
+            if (!cfg.no_builtin_vars) 
+                try vars.addBuiltinVariables(cfg);
 
             switch (mode) {
-                .run => runner.runTask(arena, gpa, io, ast, cfg, &parser, &vars) catch return 1,
-                .dump_vars => vars.dump(gpa) catch return 1,
-                .list_tasks => p.listAllTasks(ast),
+                .run => try runner.runTask(arena, gpa, io, ast, cfg, &parser, &vars),
+                .dump_vars => try vars.dump(gpa),
+                .list_tasks => p.listTasks(ast),
                 else => unreachable,
             }
         },
     }
-
-    return 0;
 }
-

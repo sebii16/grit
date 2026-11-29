@@ -5,6 +5,7 @@ const if_statement = @import("if_statement.zig");
 const variables = @import("variables.zig");
 const colors = @import("colors.zig");
 const globals = @import("globals.zig");
+const config = @import("config.zig");
 
 pub const Directive = enum {
     invalid,
@@ -16,19 +17,25 @@ pub const Directive = enum {
     @"else",
     alias,
 
-    inline fn parse(name: []const u8) Directive {
-        return std.meta.stringToEnum(Directive, name) orelse .invalid;
+    fn parse(content: []const u8) Directive {
+        return std.meta.stringToEnum(Directive, content) orelse .invalid;
     }
 };
 
+const Command = struct  {
+    str: []const u8,
+    line: u32,
+};
+
 pub const Step = union(enum) {
-    cmd: []const u8,
+    cmd: Command,
     directive: Directive,
     if_block: *if_statement.IfBlock,
 };
 
 const Var = struct {
     name: []const u8,
+    line: u32,
     value: []const u8,
 };
 
@@ -43,7 +50,7 @@ pub const Ast = union(enum) {
     TaskDecl: Task,
 };
 
-pub fn listAllTasks(self: []const Ast) void {
+pub fn listTasks(self: []const Ast) void {
     if (self.len == 0) {
         logger.err("there are no tasks", .{});
         return;
@@ -62,8 +69,8 @@ pub fn listAllTasks(self: []const Ast) void {
 
 pub const Parser = struct {
     lexer: lexer.Lexer,
-    curr: lexer.Token = .{ .value = &[_]u8{}, .type = .TOK__INVALID },
-    default_task: ?[]const u8 = null,
+    curr: lexer.Token,
+    cfg: *config.Config,
     pending_default: bool = false,
     next_alias: ?[]const u8 = null,
     task_names: std.StringHashMap(usize),
@@ -71,9 +78,11 @@ pub const Parser = struct {
     allocator: std.mem.Allocator, 
     temp_allocator: std.mem.Allocator,
 
-    pub fn init(allocator: std.mem.Allocator, gpa: std.mem.Allocator, lexer_src: []const u8) @This() {
+    pub fn init(allocator: std.mem.Allocator, gpa: std.mem.Allocator, lexer_src: []const u8, cfg: *config.Config) @This() {
         return .{
             .lexer = .{ .src = lexer_src },
+            .curr = .{ .type = .invalid, .value = &[_]u8{} },
+            .cfg = cfg,
             .task_names = .init(gpa),
             .variable_names = .init(gpa),
             .allocator = allocator,
@@ -94,31 +103,54 @@ pub const Parser = struct {
         try self.nextToken();
 
         // parse top level
-        while (self.curr.type != .TOK_EOF) {
-            if (self.curr.type == .TOK_DIRECTIVE) {
-                const directive = Directive.parse(self.curr.value);
+        while (self.curr.type != .eof) {
+            if (self.curr.type == .directive or self.curr.type == .at) {
+                const brackets = self.curr.type == .at;
 
-                switch (directive) {
-                    .default => {
-                        if (self.default_task != null or self.pending_default) 
-                            return self.parsingError("@default can only be called once", .{});
+                if (brackets) {
+                    // inside @[..., ...]
+                    try self.nextToken();
+                    try self.expect(&.{ .lbracket });
+                    try self.nextToken();
+                    try self.expect(&.{ .ident });
+                }
 
-                        self.pending_default = true;
-                    },
-                    .alias => {
+                while (true) {
+                    const directive = Directive.parse(self.curr.value);
+
+                    switch (directive) {
+                        .default => {
+                            if ((self.cfg.task != null and self.cfg.task.?.is_default == true) or self.pending_default) 
+                                return self.parsingError("@default can only be called once", .{});
+
+                            self.pending_default = true;
+                        },
+                        .alias => {
+                            try self.nextToken();
+                            try self.expect(&.{ .assign });
+
+                            try self.nextToken();
+                            try self.expect(&.{ .ident });
+
+                            self.next_alias = self.curr.value;
+                        },
+                        .invalid => return self.parsingError("directive '@{s}' doesn't exist", .{ self.curr.value }),
+                        else => return self.parsingError("directive '@{s}' is invalid at top level", .{ self.curr.value }),
+                    }
+
+                    // if normal @directive stop here
+                    if (!brackets) break;
+
+                    // for @[] directives handle commas and continue or stop after closing bracket
+                    try self.nextToken();
+                    if (self.curr.type == .comma) {
                         try self.nextToken();
-                        try self.expect(&.{ .TOK_LPAREN });
-
-                        try self.nextToken();
-                        try self.expect(&.{ .TOK_IDENT });
-
-                        self.next_alias = self.curr.value;
-
-                        try self.nextToken();
-                        try self.expect(&.{ .TOK_RPAREN });
-                    },
-                    .invalid => return self.parsingError("directive '@{s}' doesn't exist", .{ self.curr.value }),
-                    else => return self.parsingError("directive '@{s}' is invalid at top level", .{ self.curr.value }),
+                        try self.expect(&.{ .ident });
+                        continue;
+                    }
+                    
+                    try self.expect(&.{ .rbracket });
+                    break;
                 }
 
                 try self.nextToken();
@@ -144,14 +176,15 @@ pub const Parser = struct {
     }
 
     fn parseDecl(self: *Parser) !Ast {
-        if (self.curr.type != .TOK_IDENT)
+        if (self.curr.type != .ident)
             return self.parsingError("expected declaration, got '{s}'", .{ @tagName(self.curr.type) });
 
         const name = self.curr.value;
+        const line = self.lexer.line;
         try self.nextToken();
 
         switch (self.curr.type) {
-            .TOK_ASSIGN => {
+            .assign => {
                 // Variable
                 try self.validateDeclaration(name, .variable);
 
@@ -162,7 +195,7 @@ pub const Parser = struct {
                     return self.parsingError("@alias must be followed by a task declaration", .{});
 
                 try self.nextToken();
-                try self.expect(&.{ .TOK_STRING });
+                try self.expect(&.{ .string });
 
                 const value = self.curr.value;
                 try self.nextToken();
@@ -171,15 +204,17 @@ pub const Parser = struct {
                     .VarDecl = .{
                         .name = name,
                         .value = value,
+                        .line = line,
                     } 
                 };
             },
-            .TOK_LBRACE => {
+            .lbrace => {
                 // Task
                 try self.validateDeclaration(name, .task);
 
                 if (self.pending_default) {
-                    self.default_task = name;
+                    if (self.cfg.task == null)
+                        self.cfg.task = .{ .name = name, .is_default = true };
                     self.pending_default = false;
                 }
 
@@ -207,12 +242,13 @@ pub const Parser = struct {
         var steps: std.ArrayList(Step) = .empty;
         defer steps.deinit(self.temp_allocator);
 
-        outer: while (self.curr.type != .TOK_RBRACE) {
+        outer: while (self.curr.type != .rbrace) {
             switch (self.curr.type) {
-                .TOK_STRING => {
-                    try steps.append(self.temp_allocator, .{ .cmd = self.curr.value });
+                .string => {
+                    const line = self.lexer.line;
+                    try steps.append(self.temp_allocator, .{ .cmd = .{ .str = self.curr.value, .line = line } });
                 },
-                .TOK_DIRECTIVE => {
+                .directive => {
                     const directive = Directive.parse(self.curr.value);
 
                     switch (directive) {
@@ -222,7 +258,7 @@ pub const Parser = struct {
                             var current_block = first_block;
 
                             while (true) {
-                                if (self.curr.type != .TOK_DIRECTIVE) {
+                                if (self.curr.type != .directive) {
                                     break;
                                 }
 
@@ -255,7 +291,7 @@ pub const Parser = struct {
                         else => return self.parsingError("directive '@{s}' is invalid here", .{ self.curr.value }),
                     }
                 },
-                .TOK_EOF => {
+                .eof => {
                     return self.parsingError("expected '}}' got EOF", .{});
                 },
                 else => return self.parsingError("unexpected token inside task declaration: '{s}': '{s}'", .{@tagName(self.curr.type), self.curr.value}),
@@ -284,29 +320,29 @@ pub const Parser = struct {
 
         switch (if_type) {
             .@"if", .elif => {
-                try self.expect(&.{ .TOK_IDENT });
+                try self.expect(&.{ .ident });
 
                 const lhs = self.curr.value;
                 try self.nextToken();
 
                 const op: if_statement.Operator = switch (self.curr.type) {
-                    .TOK_EQ => .eq,
-                    .TOK_NEQ => .neq,
-                    .TOK_LT => .lt,
-                    .TOK_LTE => .lte,
-                    .TOK_GT => .gt,
-                    .TOK_GTE => .gte,
+                    .eq => .eq,
+                    .neq => .neq,
+                    .lt => .lt,
+                    .lte => .lte,
+                    .gt => .gt,
+                    .gte => .gte,
                     else => return self.parsingError("expected comparison operator got '{s}'", .{@tagName(self.curr.type) })
                 };
 
                 try self.nextToken();
-                try self.expect(&.{ .TOK_IDENT, .TOK_STRING });
+                try self.expect(&.{ .ident, .string });
 
                 const rhs = self.curr.value;
-                const rhs_is_string = self.curr.type == .TOK_STRING;
+                const rhs_is_string = self.curr.type == .string;
 
                 try self.nextToken();
-                try self.expect(&.{ .TOK_LBRACE });
+                try self.expect(&.{ .lbrace });
 
                 if_block.* = .{
                     .condition = if_statement.Condition.create(
@@ -320,7 +356,7 @@ pub const Parser = struct {
                 };
             },
             .@"else" => {
-                try self.expect(&.{ .TOK_LBRACE });
+                try self.expect(&.{ .lbrace });
                 if_block.* = .{
                     .condition = null,
                     .steps = try self.parseTask(),
@@ -335,18 +371,12 @@ pub const Parser = struct {
         if (name.len > globals.max_name_length)
             return self.parsingError("{s} name exceeds maximum length of {d} characters", .{@tagName(decl_type), globals.max_name_length});
 
-        if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') {
-            return self.parsingError("{s} name must start with a letter or '_', starts with '{s}{c}{s}'", .{
-                @tagName(decl_type), colors.get(.red_bold), name[0], colors.get(.reset)
-            });
-        }
-
         if (decl_type == .variable) {
             inline for (variables.builtin_variables) |v| {
                 if (std.mem.eql(u8, v, name)) {
                     return self.parsingError(
-                        "redefinition of builtin variable {s}'{s}'{s} is not allowed",
-                        .{colors.get(.bold), name, colors.get(.reset)}
+                        "redefinition of builtin variable '{s}{s}{s}' is not allowed",
+                        .{colors.get(.red_bold), name, colors.get(.reset)}
                     );
                 }
             }
@@ -371,7 +401,7 @@ pub const Parser = struct {
         while (true) {
             self.curr = try self.lexer.next();
             switch (self.curr.type) {
-                .TOK_NL, .TOK_COMMENT => continue,
+                .newline, .comment => continue,
                 else => return,
             }
         }
@@ -392,133 +422,3 @@ pub const Parser = struct {
     }
 };
 
-fn initTestParser( arena: *std.heap.ArenaAllocator, src: []const u8) Parser {
-    return Parser.init(arena.allocator(), std.testing.allocator, src);
-}
-
-fn expectParseError(src: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var parser = initTestParser(&arena, src);
-    try std.testing.expectError(error.SyntaxError, parser.parseAll());
-}
-
-fn expectParseError1(src: []const u8, err: anyerror) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var parser = initTestParser(&arena, src);
-    try std.testing.expectError(err, parser.parseAll());
-}
-
-test "empty file" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var parser = initTestParser(&arena, "");
-    const ast = try parser.parseAll();
-
-    try std.testing.expectEqual(@as(usize, 0), ast.len);
-}
-
-test "tasks" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    // valid case:
-    var parser = initTestParser(&arena, "_test { 'echo test' }");
-    const ast = try parser.parseAll();
-
-    try std.testing.expectEqual(@as(usize, 1), ast.len);
-    try std.testing.expectEqualStrings("_test", ast[0].TaskDecl.name);
-    try std.testing.expectEqualStrings("echo test", ast[0].TaskDecl.steps[0].cmd);
-
-    // duplicate
-    try expectParseError("TEST {} TEST {}");
-
-    // invalid name (cannot start with 1)
-    try expectParseError("1TEST = {}");
-}
-
-test "variables" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    // valid case:
-    var parser = initTestParser(&arena, "_test = 'test'");
-    const ast = try parser.parseAll();
-
-    try std.testing.expectEqual(@as(usize, 1), ast.len);
-    try std.testing.expectEqualStrings("_test", ast[0].VarDecl.name);
-    try std.testing.expectEqualStrings("test", ast[0].VarDecl.value);
-
-    // no value
-    try expectParseError("TEST =");
-
-    // duplicate
-    try expectParseError("TEST = '' TEST = ''");
-
-    // invalid name (cannot start with 1)
-    try expectParseError("1TEST = ''");
-}
-
-test "@alias" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    // valid case:
-    var parser = initTestParser(&arena, "@alias(a) test{}");
-    const ast = try parser.parseAll();
-
-    try std.testing.expectEqualStrings("a", ast[0].TaskDecl.alias.?);
-
-    // no braces
-    try expectParseError("@alias test {}");
-
-    // empty alias
-    try expectParseError("@alias() test {}");
-
-    // duplicate alias
-    try expectParseError("@alias(a) test {} @alias(a) test1 {}");
-}
-
-test "default task" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    // valid case:
-    var parser = initTestParser(&arena, "@default test{}");
-    _ = try parser.parseAll();
-
-    try std.testing.expectEqualStrings("test", parser.default_task.?);
-    try std.testing.expectEqual(false, parser.pending_default);
-
-    // default without task
-    try expectParseError("@default");
-
-    // default inside of task
-    try expectParseError("test { @default}");
-
-    // default called twice
-    try expectParseError("@default test { } @default test1");
-}
-
-test "unknown directive" {
-    try expectParseError("@edawdwa test{}");
-}
-
-test "if statements" {
-    // else and elif without if
-    try expectParseError("@else {}");
-    try expectParseError("@elif {}");
-
-    // double else
-    try expectParseError("@if OS == 'windows' {} @else {} @else {}");
-
-    // if without condition
-    try expectParseError("@if {}");
-
-    // elif without condition
-    try expectParseError("@if OS == 'windows' @elif");
-}

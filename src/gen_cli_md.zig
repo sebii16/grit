@@ -8,6 +8,4 @@ pub fn main(init: std.process.Init) !void {
         .sub_path = "CLI.md",
         .data = data
     });
-
-    std.debug.print("{s}\n", .{data});
 }

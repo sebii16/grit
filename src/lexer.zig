@@ -1,28 +1,31 @@
 const std = @import("std");
 const logger = @import("logger.zig");
+const colors = @import("colors.zig");
 
 pub const TokenType = enum {
-    TOK_EOF,
-    TOK_NL,
-    TOK_ASSIGN,
-    TOK_EQ,
-    TOK_NEQ,
-    TOK_GT,
-    TOK_LT,
-    TOK_LTE,
-    TOK_GTE,
-    TOK_LBRACE,
-    TOK_RBRACE,
-    TOK_COMMENT,
-    TOK_STRING,
-    TOK_IDENT,
-    TOK_DIRECTIVE,
-    TOK_LPAREN,
-    TOK_RPAREN,
-    TOK_COMMA,
-    TOK_EXCL,
-    //TOK_DOT,
-    TOK__INVALID
+    eof,
+    newline,
+    assign,
+    eq,
+    neq,
+    gt,
+    lt,
+    lte,
+    gte,
+    lbrace,
+    rbrace,
+    comment,
+    string,
+    ident,
+    directive,
+    lparen,
+    rparen,
+    comma,
+    bang,
+    lbracket,
+    rbracket,
+    at,
+    invalid,
 };
 
 pub const Token = struct {
@@ -32,125 +35,129 @@ pub const Token = struct {
 
 pub const Lexer = struct {
     src: []const u8,
-    start_pos: usize = 0,
+    start: usize = 0,
     pos: usize = 0,
     line: u32 = 1,
 
     pub fn next(self: *Lexer) !Token {
         while (true) {
-            self.start_pos = self.pos;
+            self.start = self.pos;
 
-            const c = self.peekAdvance() orelse return self.makeToken(.TOK_EOF);
+            const c = self.advance() orelse return self.makeToken(.eof);
 
             switch (c) {
+                ' ', '\t', '\r' => continue,
                 '\n' => {
                     self.line += 1;
-                    return self.makeToken(.TOK_NL);
+                    return self.makeToken(.newline);
                 },
-                ' ', '\t', '\r' => continue,
-                '<', '>', '=', '!' => return self.makeOperatorToken(),
-                '{' => return self.makeToken(.TOK_LBRACE),
-                '}' => return self.makeToken(.TOK_RBRACE),
-                '@' => return self.makeDirectiveToken(),
-                '#' => {
-                    self.handleComments();
-                    continue;
-                },
-                '(' => return self.makeToken(.TOK_LPAREN),
-                ')' => return self.makeToken(.TOK_RPAREN),
-                ',' => return self.makeToken(.TOK_COMMA),
-                '\'', '"' => return self.handleStrings(),
+                '#' => self.skipComment(),
+                '{' => return self.makeToken(.lbrace),
+                '}' => return self.makeToken(.rbrace),
+                '(' => return self.makeToken(.lparen),
+                ')' => return self.makeToken(.rparen),
+                '[' => return self.makeToken(.lbracket),
+                ']' => return self.makeToken(.rbracket),
+                ',' => return self.makeToken(.comma),
+                '=' => return self.makeToken(if (self.match('=')) .eq else .assign),
+                '!' => return self.makeToken(if (self.match('=')) .neq else .bang),
+                '<' => return self.makeToken(if (self.match('=')) .lte else .lt),
+                '>' => return self.makeToken(if (self.match('=')) .gte else .gt),
+                '@' => return self.makeDirective(),
+                '\'', '"' => return self.makeString(c),
                 else => {
-                    if (std.ascii.isAlphanumeric(c) or c == '_') {
-                        return self.makeIdentToken();
+                    if (isIdentChar(c)) return self.makeIdent();
+
+                    if (c > 127) {
+                        logger.syntax(self.line, "unexpected non-ASCII character", .{});
                     } else {
-                        logger.syntax(self.line, "unexpected {s}", .{
-                            if (c > 127) "non-ASCII character" else "character '" ++ [_]u8{c} ++ "'"
-                        });
-                        return error.UnexpectedCharacter;
+                        logger.syntax(self.line, "unexpected character '{c}'", .{c});
                     }
+                    return error.UnexpectedCharacter;
                 },
             }
         }
     }
 
-    fn makeOperatorToken(self: *Lexer) Token {
-        const token_type: TokenType = blk: switch (self.peekPrev()) {
-            '<' => if (self.peekAdvance() == '=') .TOK_LTE else { self.pos -= 1; break :blk .TOK_LT; },
-            '>' => if (self.peekAdvance() == '=') .TOK_GTE else { self.pos -= 1; break :blk .TOK_GT; },
-            '=' => if (self.peekAdvance() == '=') .TOK_EQ else { self.pos -= 1; break :blk .TOK_ASSIGN; },
-            '!' => if (self.peekAdvance() == '=') .TOK_NEQ else { self.pos -= 1; break :blk .TOK_EXCL; },
-            else => unreachable,
-        };
+    fn match(self: *Lexer, expected: u8) bool {
+        if (self.peek() != expected) return false;
 
-        return self.makeToken(token_type);
+        self.pos += 1;
+        return true;
     }
 
-    fn peekAdvance(self: *Lexer) ?u8 {
+    pub fn peek(self: *Lexer) ?u8 {
         if (self.pos >= self.src.len) return null;
-        defer self.pos += 1; // advance after returning the current character 
-
-        return self.peek();
-    }
-
-    fn peekPrev(self: *Lexer) u8 {
-        return self.src[self.pos - 1];
-    }
-
-    fn peek(self: *Lexer) u8 {
         return self.src[self.pos];
     }
 
+    fn advance(self: *Lexer) ?u8 {
+        const c = self.peek() orelse return null;
+        self.pos += 1;
+        return c;
+    }
+
+    fn isIdentChar(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '_';
+    }
+
     fn nextIdentifier(self: *Lexer) void {
-        while (self.peekAdvance()) |c| {
-            if (!std.ascii.isAlphanumeric(c) and c != '_') {
-                self.pos -= 1; // go back to the last valid character
-                break;
-            }
+        while (self.peek()) |c| {
+            if (!isIdentChar(c)) break;
+            self.pos += 1;
         }
     }
 
     fn makeToken(self: *Lexer, tt: TokenType) Token {
-        return Token{ .type = tt, .value = self.src[self.start_pos..self.pos] };
+        return Token{ .type = tt, .value = self.src[self.start..self.pos] };
     }
     
-    fn makeIdentToken(self: *Lexer) Token {
+    fn makeIdent(self: *Lexer) !Token {
         self.nextIdentifier();
 
-        return self.makeToken(.TOK_IDENT);
+        const ident = self.makeToken(.ident);
+        
+        if (!std.ascii.isAlphabetic(ident.value[0]) and ident.value[0] != '_') {
+            logger.syntax(self.line, "declaration name must start with an alphabetic character or '_' starts with '{s}{c}{s}'", .{
+                colors.get(.red_bold), ident.value[0], colors.get(.reset) 
+            });
+            return error.InvalidIdentifierName;
+        }
+
+        return ident;
     }
 
-    fn makeDirectiveToken(self: *Lexer) !Token {
-        self.start_pos += 1; // start after @
+    fn makeDirective(self: *Lexer) !Token {
+        if (self.peek()) |c| {
+            if (!isIdentChar(c)) return self.makeToken(.at);
+        }
+
+        self.start += 1; // start after @
         self.nextIdentifier();
 
-        return self.makeToken(.TOK_DIRECTIVE);
+        return self.makeToken(.directive);
     }
 
-    fn handleComments(self: *Lexer) void {
-        while (self.peekAdvance()) |c| {
-            if (c == '\n') {
-                self.pos -= 1; // dont include the new line
-                break;
-            }
+    fn skipComment(self: *Lexer) void {
+        while (self.peek()) |c| {
+            if (c == '\n') break;
+            self.pos += 1;
         }
     }
     
-    fn handleStrings(self: *Lexer) !Token {
-        const q = self.src[self.start_pos]; // get which kind of quote opened the string (' or ")
+    fn makeString(self: *Lexer, quote: u8) !Token {
+        self.start += 1; // start after the opening quote
 
-        self.start_pos += 1; // start after the opening quote
-
-        while (self.peekAdvance()) |c| {
+        while (self.peek()) |c| {
             if (c == '\n') break;
 
-            if (c == q) {
-                self.pos -= 1; // end before the closing quote
+            if (c == quote) {
+                const tok = self.makeToken(.string);
+                self.pos += 1;
 
-                defer self.pos += 1; // move past the closing quote after returning
-
-                return self.makeToken(.TOK_STRING);
+                return tok;
             }
+            self.pos += 1;
         }
 
         logger.syntax(self.line, "unterminated string", .{});
