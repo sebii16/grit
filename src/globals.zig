@@ -7,12 +7,12 @@ pub const arch = builtin.target.cpu.arch;
 pub var cfg = config.Config{};
 
 pub const default_file = "gritfile";
-pub const max_name_length = 256;
+pub const max_name_length = 128;
 
 pub const ver = std.SemanticVersion{
     .major = 0,
     .minor = 9,
-    .patch = 0
+    .patch = 1
 };
 
 pub const ver_str = std.fmt.comptimePrint("{d}.{d}.{d}", .{ ver.major, ver.minor, ver.patch });

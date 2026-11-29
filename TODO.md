@@ -7,4 +7,4 @@
 - [x] Improve cli error messages
 - [x] Add variable expansion inside of variable declarations
 - [x] Accept chained directives @[...]
-- [ ] Add task descriptions
+- [x] Add task descriptions

@@ -86,7 +86,7 @@ test "@alias" {
 
     try std.testing.expectEqualStrings("a", ast[0].TaskDecl.alias.?);
 
-    // no braces
+    // no value
     try expectParseError("@alias test {}");
 
     // empty alias
@@ -94,6 +94,20 @@ test "@alias" {
 
     // duplicate alias
     try expectParseError("@alias=a test {} @alias=a test1 {}");
+}
+
+test "@desc" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // valid case:
+    var parser = initTestParser(&arena, "@desc=\"a\" test{}");
+    const ast = try parser.parseAll();
+
+    try std.testing.expectEqualStrings("a", ast[0].TaskDecl.desc.?);
+
+    // no value
+    try expectParseError("@desc test {}");
 }
 
 test "default task" {

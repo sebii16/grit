@@ -16,6 +16,7 @@ pub const Directive = enum {
     elif,
     @"else",
     alias,
+    desc,
 
     fn parse(content: []const u8) Directive {
         return std.meta.stringToEnum(Directive, content) orelse .invalid;
@@ -41,6 +42,7 @@ const Var = struct {
 
 const Task = struct {
     name: []const u8,
+    desc: ?[]const u8 = null,
     alias: ?[]const u8 = null,
     steps: []Step,
 };
@@ -50,19 +52,44 @@ pub const Ast = union(enum) {
     TaskDecl: Task,
 };
 
+fn labelLen(task: Task) usize {
+    return task.name.len + if (task.alias) |a| a.len + 3 else 0;
+}
+
 pub fn listTasks(self: []const Ast) void {
     if (self.len == 0) {
         logger.err("there are no tasks", .{});
         return;
     }
 
+    var spaces: [globals.max_name_length * 1.5 + 3]u8 = undefined;
+    @memset(&spaces, ' ');
+
+    logger.debug("{d}", .{spaces.len});
+
+    var max_width: usize = 0;
     for (self) |node| {
         switch (node) {
-            .VarDecl => {},
+            .TaskDecl => |task| max_width = @max(max_width, labelLen(task)),
+            else => {},
+        }
+    }
+
+    logger.info("Available tasks:", .{});
+
+    for (self) |node| {
+        switch (node) {
             .TaskDecl => |task| {
-                //if (task.description) |desc| logger.out(true, .none, null, "{s}", .{desc});
-                logger.out(true, .none, null, "{s}", .{task.name});
-            }
+                const pad = spaces[0..max_width - labelLen(task) + 2];
+                const desc = task.desc orelse "";
+
+                if (task.alias) |a| {
+                    logger.info("   {s}{s}{s} ({s}){s}{s}", .{ colors.get(.bold), task.name, colors.get(.reset), a, pad, desc });
+                } else {
+                    logger.info("   {s}{s}{s}{s}{s}", .{ colors.get(.bold), task.name, colors.get(.reset), pad, desc });
+                }
+            },
+            else => {},
         }
     }
 }
@@ -73,6 +100,7 @@ pub const Parser = struct {
     cfg: *config.Config,
     pending_default: bool = false,
     next_alias: ?[]const u8 = null,
+    next_desc: ?[]const u8 = null,
     task_names: std.StringHashMap(usize),
     variable_names: std.StringHashMap(usize),
     allocator: std.mem.Allocator, 
@@ -134,6 +162,15 @@ pub const Parser = struct {
 
                             self.next_alias = self.curr.value;
                         },
+                        .desc => {
+                            try self.nextToken();
+                            try self.expect(&.{ .assign });
+
+                            try self.nextToken();
+                            try self.expect(&.{ .string });
+
+                            self.next_desc = self.curr.value;
+                        },
                         .invalid => return self.parsingError("directive '@{s}' doesn't exist", .{ self.curr.value }),
                         else => return self.parsingError("directive '@{s}' is invalid at top level", .{ self.curr.value }),
                     }
@@ -145,7 +182,8 @@ pub const Parser = struct {
                     try self.nextToken();
                     if (self.curr.type == .comma) {
                         try self.nextToken();
-                        try self.expect(&.{ .ident });
+                        try self.expect(&.{ .ident, .rbracket });
+                        if (self.curr.type == .rbracket) break;
                         continue;
                     }
                     
@@ -224,10 +262,16 @@ pub const Parser = struct {
                     self.next_alias = null;
                 }
 
+                const desc = self.next_desc;
+                if (desc) |_| {
+                    self.next_desc = null;
+                }
+
                 return .{
                     .TaskDecl = .{
                         .name = name, 
                         .alias = alias,
+                        .desc = desc,
                         .steps = try self.parseTask(),
                     }
                 };
@@ -368,8 +412,9 @@ pub const Parser = struct {
     }
 
     fn validateDeclaration(self: *@This(), name: []const u8, decl_type: enum {variable, task, alias}) !void {
-        if (name.len > globals.max_name_length)
-            return self.parsingError("{s} name exceeds maximum length of {d} characters", .{@tagName(decl_type), globals.max_name_length});
+        const max_len: usize = if (decl_type == .alias) globals.max_name_length / 2 else globals.max_name_length;
+        if (name.len > max_len)
+            return self.parsingError("{s} name exceeds maximum length of {d} characters", .{@tagName(decl_type), max_len});
 
         if (decl_type == .variable) {
             inline for (variables.builtin_variables) |v| {
@@ -407,18 +452,38 @@ pub const Parser = struct {
         }
     }
 
-    inline fn parsingError(self: *const Parser, comptime fmt: []const u8, args: anytype) error{SyntaxError} {
+    fn parsingError(self: *const Parser, comptime fmt: []const u8, args: anytype) error{SyntaxError} {
         logger.syntax(self.lexer.line, fmt, args);
         return error.SyntaxError;
     }
 
+    fn tokenListToString(gpa: std.mem.Allocator, tokens: []const lexer.TokenType) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(gpa);
+
+        for (tokens, 0..) |tok, i| {
+            if (i == tokens.len - 1) try buf.appendSlice(gpa, " or ") else if (i != 0) try buf.appendSlice(gpa, ", ");
+            try buf.appendSlice(gpa, @tagName(tok));
+        }
+
+        return buf.toOwnedSlice(gpa);
+    }
+
     fn expect(self: *Parser, comptime tokens: []const lexer.TokenType) !void {
+        if (tokens.len == 0) return;
         inline for (tokens) |token| {
             if (self.curr.type == token)
                 return;
         }
 
-        return self.parsingError("unexpected token '{s}'", .{ @tagName(self.curr.type) });
+        const expected: []const u8 = if (tokens.len == 1) @tagName(tokens[0]) else try tokenListToString(self.temp_allocator, tokens);
+
+        defer if (tokens.len > 1) {
+            self.temp_allocator.free(expected);
+            logger.debug("freed token list", .{});
+        };
+
+        return self.parsingError("unexpected token. expected '{s}' got '{s}' with value '{s}'", .{ expected, @tagName(self.curr.type), self.curr.value });
     }
 };
 

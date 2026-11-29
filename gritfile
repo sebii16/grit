@@ -13,7 +13,7 @@ clean {
     "rm gen_cli_md"
 }
 
-@[default, alias=d]
+@[default, alias=d, desc="debug build task"]
 debug {
     @if OS == "windows" {
         "zig build-exe $FILES -femit-bin=$DEBUG_OUT.exe $DEBUG_FLAGS"
@@ -42,7 +42,7 @@ install {
   }
 }
 
-@alias=gen
+@[alias=gen, desc="generates a fresh cli.md"]
 gen_cli_md {
     @if OS == "windows" {
         'zig build-exe src/gen_cli_md.zig -femit-bin="gen_cli_md.exe"'

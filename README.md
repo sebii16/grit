@@ -93,7 +93,7 @@ build {
     }
 }
 
-@alias(test)
+@alias=test
 another_task {
     "echo test"
 }
@@ -135,7 +135,7 @@ grit --shell "pwsh.exe -c"
 
 ## Built-in Variables
 
-These variables are automatically available. They are reserved and can't be overwritten.
+These variables are automatically available. They are reserved and can't be overwritten by default, this can be turned off with `--no-builtin-vars`
 
 | Variable       | Description                                                          |
 | -------------- | ---------------------------------------------------------------------|
