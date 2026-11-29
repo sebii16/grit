@@ -39,7 +39,7 @@ Lines starting with `#` are comments and ignored.
 
 ### Variable declarations and expansion
 
-Declare variables with `NAME = "value"` and expand them inside commands with `$NAME`.
+Declare variables with `NAME = "value"` and expand them inside strings with `$NAME`.
 
 To get a literal `$`, write `$$`.
 
@@ -61,7 +61,7 @@ or to use double quotes inside strings:
 
 ### Directives
 
-Directives start with `@` and modify how following commands or tasks behave.
+Directives start with `@` and modify info and behavior of tasks or commands.
 
 | Directive             | Effect                                                                              |
 | --------------------- | ----------------------------------------------------------------------------------- |
@@ -70,8 +70,10 @@ Directives start with `@` and modify how following commands or tasks behave.
 | `@sequential`         | Commands after this run one at a time (default).                                    |
 | `@if, @elif, @else`   | Executes the first block whose condition is true, or a @else block if none are true |
 | `@alias`              | Create an alias for a task.                                                         |
+| `@desc`               | Set task description.                                                               |
 
 Parallel and sequential blocks can be mixed inside a task.
+Directives can be chained like this: `@[default, alias=abc, desc="abc"]`.
 
 ## Example
 
@@ -79,7 +81,8 @@ Parallel and sequential blocks can be mixed inside a task.
 # Variable declarations
 SRC = "src/main.zig"
 OUT = "grit"
-FLAGS = "-O Debug -lc"
+FLAGS = "-O Debug"
+EXPANDED_VAR = "$FLAGS"
 
 # Default task
 @default
@@ -95,7 +98,7 @@ build {
 
 @alias=test
 another_task {
-    "echo test"
+    "echo $EXPANDED_VAR"
 }
 ```
 
